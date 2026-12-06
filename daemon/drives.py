@@ -107,7 +107,7 @@ def _parse_segment(route: str, seg: int, seg_dir: Path) -> dict | None:
     qlog = seg_dir / "qlog.bz2"
     if not qlog.exists():
       return None
-  from tools.lib.logreader import LogReader   # heavy import, only inside the indexer
+  from openpilot.tools.lib.logreader import LogReader   # heavy import, only inside the indexer
 
   # NOTE on time: logMonoTime is monotonic across the whole ROUTE, and loggerd replays the route-start
   # initData at the head of EVERY segment qlog — so "first message time" is the ROUTE start, not the
