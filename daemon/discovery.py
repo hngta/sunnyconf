@@ -4,8 +4,7 @@ without knowing its IP.
 
 Chosen stack (see INVESTIGATION.md): a self-contained, stdlib-only multicast-DNS responder. We do NOT
 depend on `zeroconf` (a pip dep would not reach the AGNOS image via the git-only updater) nor on system
-avahi (not guaranteed present, and wiring it would require a launch-script hook we avoid). If `zeroconf`
-happens to be importable (e.g. a dev box) we use it for convenience. Discovery is best-effort: any
+avahi (not guaranteed present, and wiring it would require a launch-script hook we avoid). Discovery is best-effort: any
 failure is logged and the HTTP service still runs — the Android client also has a subnet-scan fallback.
 
 Advertises: type `_sunnyconf._tcp.local.`, instance `comma4._sunnyconf._tcp.local.`, port 8765,
@@ -24,6 +23,7 @@ from . import DEFAULT_PORT, SERVICE_TYPE, SERVICE_INSTANCE
 _MCAST_ADDR = "224.0.0.251"
 _MCAST_PORT = 5353
 _TTL = 120
+_HOST_ALIAS = "comma.local."
 
 # DNS record types
 _A, _PTR, _TXT, _SRV, _ANY = 1, 12, 16, 33, 255
@@ -125,6 +125,8 @@ class _StdlibResponder:
       _rr(self.instance, _TXT, _txt_rdata(self.txt), cache_flush=True),
       _rr(self.host, _A, socket.inet_aton(ip), cache_flush=True),
     ]
+    if self.host.lower() != _HOST_ALIAS:
+      answers.append(_rr(_HOST_ALIAS, _A, socket.inet_aton(ip), cache_flush=True))
     header = struct.pack("!HHHHHH", 0, 0x8400, 0, len(answers), 0, 0)  # QR=1, AA=1
     return header + b"".join(answers)
 
@@ -134,7 +136,7 @@ class _StdlibResponder:
 
   def _matches(self, qname: str) -> bool:
     q = qname.lower()
-    return q in (self.service.lower(), self.instance.lower(), self.host.lower())
+    return q in (self.service.lower(), self.instance.lower(), self.host.lower(), _HOST_ALIAS)
 
   def _loop(self):
     sock = self._sock
@@ -240,45 +242,8 @@ class _StdlibResponder:
         pass
 
 
-class _ZeroconfBackend:
-  """Optional: used only if python-zeroconf is importable (dev convenience)."""
-  def __init__(self, port: int, txt: dict, instance: str):
-    self.port, self.txt, self.instance = port, txt, instance
-    self._zc = None
-    self._info = None
-
-  def start(self):
-    from zeroconf import Zeroconf, ServiceInfo
-    ip = local_ip()
-    self._zc = Zeroconf()
-    self._info = ServiceInfo(
-      SERVICE_TYPE,
-      f"{self.instance}.{SERVICE_TYPE}",
-      addresses=[socket.inet_aton(ip)],
-      port=self.port,
-      properties={k: str(v) for k, v in self.txt.items()},
-      server=f"{self.instance}.local.",
-    )
-    self._zc.register_service(self._info)
-    cloudlog.info(f"sunnyconf: mDNS responder advertising {self.instance} (zeroconf)")
-
-  def stop(self):
-    try:
-      if self._zc and self._info:
-        self._zc.unregister_service(self._info)
-      if self._zc:
-        self._zc.close()
-    except Exception:
-      pass
-
-
 def start_discovery(port: int = DEFAULT_PORT, txt: dict | None = None, instance: str = SERVICE_INSTANCE):
-  txt = txt or {}
-  try:
-    import zeroconf  # noqa: F401
-    backend = _ZeroconfBackend(port, txt, instance)
-  except Exception:
-    backend = _StdlibResponder(port, txt, instance)
+  backend = _StdlibResponder(port, txt or {}, instance)
   try:
     backend.start()
     return backend
