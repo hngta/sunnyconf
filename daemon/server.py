@@ -25,6 +25,7 @@ Endpoints:
   GET  /drives/live            -> is a drive recording right now + started/elapsed/distance so far
   GET  /drives/<route>/track   -> merged GPS points + engagement bar + event markers (app-ready)
   GET  /drives/<route>/thumb/<seg>     -> per-minute road JPEG (filmstrip)
+  GET  /drives/<route>/thumb/<cam>/<seg> -> on-demand HD camera JPEG
   GET  /drives/<route>/playlist.m3u8   -> HLS playlist of the route's qcamera segments (+ /qcam/<seg>.ts)
   DELETE /drives/<route>       -> delete a drive's recordings + cache (409 while it's being recorded)
   PUT  /maps  {"countries"}    -> set the (multi-)country map selection [{"ref","title"},...]
@@ -1007,7 +1008,12 @@ class _Handler(BaseHTTPRequestHandler):
     if sub == "track":
       tr = drives.route_track(route)
       return self._send(200, tr) if tr else self._send(404, {"error": "not_indexed", "route": route})
-    if sub == "thumb" and len(parts) > 2 and parts[2].isdigit():
+    if sub == "thumb" and len(parts) == 4 and parts[3].isdigit():
+      jpeg = drives.camera_thumbnail(route, int(parts[3]), parts[2])
+      if jpeg:
+        return self._send_raw(200, "image/jpeg", jpeg)
+      return self._send(404, {"error": "no_thumb"})
+    if sub == "thumb" and len(parts) == 3 and parts[2].isdigit():
       p = drives.thumb_path(route, int(parts[2]))
       if p.exists():
         return self._send_raw(200, "image/jpeg", p.read_bytes())

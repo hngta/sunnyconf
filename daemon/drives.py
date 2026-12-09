@@ -20,6 +20,7 @@ import os
 import re
 import threading
 import time
+from functools import lru_cache
 from pathlib import Path
 
 from openpilot.common.swaglog import cloudlog
@@ -503,7 +504,10 @@ def route_summaries() -> list[dict]:
       continue
     data = _load_route_file(f.stem)
     if data and "summary" in data:
-      out.append(data["summary"])
+      out.append({
+        **data["summary"],
+        "segment_start_unix": {key: seg["start_unix"] for key, seg in data["segments"].items()},
+      })
   out.sort(key=lambda r: r["start_unix"], reverse=True)
   return out
 
@@ -602,6 +606,43 @@ def live_status(onroad: bool = False) -> dict:
 # transcode) via the openpilot venv's PyAV (AGNOS has no ffmpeg); +faststart so the moov leads the file.
 _CAM_FILES = {"q": "qcamera.ts", "road": "fcamera.hevc", "wide": "ecamera.hevc", "driver": "dcamera.hevc"}
 _remux_lock = threading.Lock()
+_thumb_lock = threading.Lock()
+
+
+def camera_thumbnail(route: str, seg: int, cam: str) -> bytes | None:
+  """Decode only the first frame of an HD camera, not the whole segment."""
+  fname = _CAM_FILES.get(cam)
+  if not fname or cam == "q":
+    return None
+  src = REALDATA / f"{route}--{seg}" / fname
+  try:
+    with _thumb_lock:
+      return _encode_camera_thumbnail(src, src.stat().st_mtime_ns)
+  except FileNotFoundError:
+    return None
+  except Exception:
+    cloudlog.exception("sunnyconf.drives: could not decode camera thumbnail")
+    return None
+
+
+@lru_cache(maxsize=128)
+def _encode_camera_thumbnail(src: Path, _mtime_ns: int) -> bytes | None:
+  import av
+
+  with av.open(str(src), format="hevc") as video:
+    video.streams.video[0].codec_context.thread_count = 1
+    frame = next(video.decode(video=0), None)
+    if frame is None:
+      return None
+    scale = min(1, 320 / max(frame.width, frame.height))
+    width = max(2, int(frame.width * scale) // 2 * 2)
+    height = max(2, int(frame.height * scale) // 2 * 2)
+    jpeg = av.CodecContext.create("mjpeg", "w")
+    jpeg.width = width
+    jpeg.height = height
+    jpeg.pix_fmt = "yuvj420p"
+    scaled = frame.reformat(width=width, height=height, format=jpeg.pix_fmt)
+    return b"".join(bytes(packet) for packet in jpeg.encode(scaled) + jpeg.encode(None)) or None
 
 
 def _cam_cache_dir() -> Path:
