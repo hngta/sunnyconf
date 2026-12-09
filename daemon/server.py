@@ -6,10 +6,11 @@ INVESTIGATION.md): the on-device updater never runs pip/uv, so a new third-party
 the car; the stdlib is guaranteed present. The surface is tiny (a handful of endpoints) and the
 synchronous handler pairs naturally with the synchronous Params() API.
 
-Auth: every endpoint except /health and /pair requires `Authorization: Bearer <token>` (see auth.py).
+Auth: every endpoint except /health, /pair and GET /ui/ requires `Authorization: Bearer <token>` (see auth.py).
 Pair once with the PIN shown on the comma screen; the client then holds a long-lived token.
 
 Endpoints:
+  GET  /ui/                    -> bundled offline SunnyLink HTML   (open, when installed)
   GET  /health                 -> {"ok": true}                       (open)
   POST /pair  {pin,client_id,label} -> {token, ...} | 401 bad_pin    (open; proves physical access)
   GET  /status                 -> {onroad, offroad, model, dongle_id, schema_version, ...}
@@ -54,6 +55,8 @@ from . import device
 from . import drives
 from . import schema_gen
 from . import values
+
+OFFLINE_HTML = Path(__file__).resolve().parent.parent / "SunnyLink-Offline.html"
 
 _WRITABLE_TYPES = {"BOOL", "INT", "FLOAT", "STRING"}
 
@@ -385,7 +388,7 @@ def authorized(method):
   def wrapper(self, *args, **kwargs):
     parsed = urlparse(self.path)
     path = parsed.path.rstrip("/") or "/"
-    if path in _OPEN_PATHS:
+    if path in _OPEN_PATHS or (self.command == "GET" and path == "/ui"):
       return method(self, *args, **kwargs)
     if auth.token_ok(self.headers.get("Authorization")):
       return method(self, *args, **kwargs)
@@ -539,6 +542,8 @@ class _Handler(BaseHTTPRequestHandler):
     refresh = q.get("refresh", ["0"])[0] in ("1", "true")
     include_all = q.get("all", ["0"])[0] in ("1", "true")
     try:
+      if path == "/ui":
+        return self._send_file(OFFLINE_HTML, "text/html; charset=utf-8")
       if path == "/health":
         return self._send(200, {"ok": True})
       if path == "/status":

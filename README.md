@@ -39,6 +39,14 @@ repo you don't control, so you need your own fork of sunnypilot with your drivin
 top of it. Keeping that fork current is a two-command routine — see
 [Keeping up with upstream](#keeping-up-with-upstream-sunnypilot).
 
+## Optional offline SunnyLink UI
+
+On a build host, run `git submodule update --init sunnylink`. In that submodule,
+run `pnpm install --frozen-lockfile` and `pnpm build:offline`, then copy
+`sunnylink/build-offline/SunnyLink-Offline.html` to the SunnyConf root.
+The daemon serves it at `http://<device-ip>:8765/ui/`; device APIs still require
+pairing. Only the HTML is needed on the device. The daemon works without it.
+
 ## Install
 
 On your PC, in a clone of **your** fork, on the branch your device installs from:

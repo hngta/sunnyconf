@@ -1,0 +1,4 @@
+[submodule "sunnylink"]
+	path = sunnylink
+	url = https://github.com/hngta/sunnylink.git
+	branch = dev
