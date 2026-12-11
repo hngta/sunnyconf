@@ -718,6 +718,10 @@ def _mux_audio(out, oaudio, ain, aist, base_pts: int) -> None:
     out.mux(p)
 
 
+class VideoRemuxError(Exception):
+  """The source exists but could not be packaged as MP4."""
+
+
 def remux_mp4(route: str, seg: int, cam: str) -> Path | None:
   """ONE HD segment → faststart MP4 (HEVC video + grafted qcamera AAC audio). On demand; cached."""
   fname = _CAM_FILES.get(cam)
@@ -760,9 +764,9 @@ def remux_mp4(route: str, seg: int, cam: str) -> Path | None:
           ain.close()
       tmp.replace(dst)
       cloudlog.info(f"sunnyconf.drives: remuxed {route}--{seg} {cam} in {time.monotonic() - t0:.1f}s")
-    except Exception:
+    except Exception as exc:
       cloudlog.exception(f"sunnyconf.drives: remux failed {src}")
-      return None
+      raise VideoRemuxError(cam) from exc
   _trim_cam_cache()
   return dst
 

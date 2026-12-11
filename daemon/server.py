@@ -1035,7 +1035,10 @@ class _Handler(BaseHTTPRequestHandler):
       # per-segment seekable MP4 (the detail player's format for all four cameras)
       seg = parts[3][:-4]
       if seg.isdigit():
-        p = drives.remux_mp4(route, int(seg), parts[2])
+        try:
+          p = drives.remux_mp4(route, int(seg), parts[2])
+        except drives.VideoRemuxError:
+          return self._send(500, {"error": "video_remux_failed"})
         if p is not None:
           drives.prefetch_next(route, int(seg), parts[2])   # warm the next minute
           return self._send_file(p, "video/mp4")
