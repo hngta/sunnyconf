@@ -18,6 +18,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
+import subprocess
+import sys
 import threading
 import time
 from functools import lru_cache
@@ -521,7 +524,6 @@ def route_track(route: str) -> dict | None:
 def delete_route(route: str) -> dict:
   """Remove a route's recordings + cache (the app's per-drive delete; frees ~120MB per minute of drive).
   Refuses while any of its segments is still being written."""
-  import shutil
   seg_dirs = sorted(REALDATA.glob(f"{route}--*"))
   for d in seg_dirs:
     if not _finalized(d) and (d / "qlog.zst").exists() is False and any(d.iterdir()):
@@ -603,7 +605,7 @@ def live_status(onroad: bool = False) -> dict:
 #   HD (f/e/dcamera.hevc): NOT concatenated (a whole HD drive is ~37MB/min → gigabytes). Served PER SEGMENT
 #     on demand; HD is for inspecting a moment, so a brief reload at a minute boundary is fine.
 # Audio (AAC) exists only in qcamera.ts; it's grafted onto the HD segments too. Stream-copy only (no
-# transcode) via the openpilot venv's PyAV (AGNOS has no ffmpeg); +faststart so the moov leads the file.
+# transcode) via the FFmpeg CLI shipped by comma-deps-ffmpeg in the AGNOS venv, with +faststart.
 _CAM_FILES = {"q": "qcamera.ts", "road": "fcamera.hevc", "wide": "ecamera.hevc", "driver": "dcamera.hevc"}
 _remux_lock = threading.Lock()
 _thumb_lock = threading.Lock()
@@ -620,29 +622,34 @@ def camera_thumbnail(route: str, seg: int, cam: str) -> bytes | None:
       return _encode_camera_thumbnail(src, src.stat().st_mtime_ns)
   except FileNotFoundError:
     return None
+  except subprocess.CalledProcessError as exc:
+    cloudlog.warning(f"sunnyconf.drives: could not decode {src}: {exc.stderr}")
+    return None
   except Exception:
     cloudlog.exception("sunnyconf.drives: could not decode camera thumbnail")
     return None
 
 
-@lru_cache(maxsize=128)
-def _encode_camera_thumbnail(src: Path, _mtime_ns: int) -> bytes | None:
-  import av
+def _ffmpeg(*args: str, timeout: float) -> bytes:
+  # The daemon may not inherit the activated venv's PATH.
+  venv_cli = Path(sys.executable).with_name("ffmpeg")
+  executable = str(venv_cli) if venv_cli.is_file() else shutil.which("ffmpeg")
+  if executable is None:
+    raise RuntimeError("FFmpeg CLI not found (comma-deps-ffmpeg)")
+  result = subprocess.run([executable, "-hide_banner", "-loglevel", "error", "-nostdin", *args],
+                          capture_output=True, timeout=timeout)
+  if result.returncode != 0:
+    detail = result.stderr.decode(errors="replace").strip()
+    raise subprocess.CalledProcessError(result.returncode, executable, stderr=detail)
+  return result.stdout
 
-  with av.open(str(src), format="hevc") as video:
-    video.streams.video[0].codec_context.thread_count = 1
-    frame = next(video.decode(video=0), None)
-    if frame is None:
-      return None
-    scale = min(1, 320 / max(frame.width, frame.height))
-    width = max(2, int(frame.width * scale) // 2 * 2)
-    height = max(2, int(frame.height * scale) // 2 * 2)
-    jpeg = av.CodecContext.create("mjpeg", "w")
-    jpeg.width = width
-    jpeg.height = height
-    jpeg.pix_fmt = "yuvj420p"
-    scaled = frame.reformat(width=width, height=height, format=jpeg.pix_fmt)
-    return b"".join(bytes(packet) for packet in jpeg.encode(scaled) + jpeg.encode(None)) or None
+
+@lru_cache(maxsize=128)
+def _encode_camera_thumbnail(src: Path, _mtime_ns: int) -> bytes:
+  return _ffmpeg("-threads", "1", "-f", "hevc", "-i", str(src), "-frames:v", "1",
+                 "-vf", "scale=320:320:force_original_aspect_ratio=decrease:force_divisible_by=2",
+                 "-c:v", "mjpeg", "-threads", "1", "-abort_on", "empty_output",
+                 "-f", "image2", "-update", "1", "pipe:1", timeout=10)
 
 
 def _cam_cache_dir() -> Path:
@@ -676,48 +683,6 @@ def _trim_cam_cache(cap_bytes: int = 2 * 1024 ** 3) -> None:
     pass
 
 
-def _mux_video(out, ovideo, vin, vist, raw: float, base_pts: int) -> None:
-  """Copy one input's video packets to `ovideo`, rebased so this segment starts at `base_pts` (in the
-  output video time_base). Raw HEVC has no timestamps → synthesise 20 fps."""
-  vtb = vist.time_base
-  step = int(1 / (20 * float(vtb))) if vtb else 4500
-  vi, vfirst = 0, None
-  for p in vin.demux(vist):
-    if p.size == 0:
-      continue
-    if raw:
-      p.pts = base_pts + vi * step
-      p.dts = p.pts
-      vi += 1
-    else:
-      ref = p.dts if p.dts is not None else p.pts
-      if ref is None:
-        continue
-      if vfirst is None:
-        vfirst = ref
-      p.pts = base_pts + (ref - vfirst)
-      p.dts = p.pts
-    p.stream = ovideo
-    out.mux(p)
-
-
-def _mux_audio(out, oaudio, ain, aist, base_pts: int) -> None:
-  atb = aist.time_base
-  afirst = None
-  for p in ain.demux(aist):
-    if p.size == 0:
-      continue
-    ref = p.dts if p.dts is not None else p.pts
-    if ref is None:
-      continue
-    if afirst is None:
-      afirst = ref
-    p.pts = base_pts + (ref - afirst)
-    p.dts = p.pts
-    p.stream = oaudio
-    out.mux(p)
-
-
 class VideoRemuxError(Exception):
   """The source exists but could not be packaged as MP4."""
 
@@ -730,43 +695,44 @@ def remux_mp4(route: str, seg: int, cam: str) -> Path | None:
   src = REALDATA / f"{route}--{seg}" / fname
   if not src.exists():
     return None
-  dst = _cam_cache_dir() / f"{route}--{seg}--{cam}.mp4"
+  raw = fname.endswith(".hevc")
+  # Ignore older HD cache entries that may carry a Safari-incompatible tag.
+  cache_tag = "--hvc1" if raw else ""
+  dst = _cam_cache_dir() / f"{route}--{seg}--{cam}{cache_tag}.mp4"
   if dst.exists():
     return dst
   with _remux_lock:
     if dst.exists():
       return dst
     t0 = time.monotonic()
-    raw = fname.endswith(".hevc")
     tmp = dst.with_suffix(".tmp")
-    qpath = REALDATA / f"{route}--{seg}" / "qcamera.ts"
+    qpath = src.with_name("qcamera.ts")
+    video_input = ("-f", "hevc", "-r", "20", "-i", str(src)) if raw else ("-i", str(src))
+    audio_input = ("-i", str(qpath)) if raw and qpath.is_file() else ()
+    audio_map = ("-map", "1:a:0?") if raw else ("-map", "0:a:0?")
+    if raw and not audio_input:
+      audio_map = ()
+    tag = ("-tag:v", "hvc1") if raw else ()
+    output = ("-c", "copy", *tag, "-movflags", "+faststart", "-abort_on", "empty_output_stream",
+              "-y", "-f", "mp4", str(tmp))
     try:
-      import av
-      vin = av.open(str(src), format="hevc" if raw else None)
-      ain = None
       try:
-        try:
-          ain = av.open(str(qpath))
-          aist = ain.streams.audio[0] if ain.streams.audio else None
-        except Exception:
-          aist = None
-        out = av.open(str(tmp), mode="w", format="mp4", options={"movflags": "+faststart"})
-        vist = vin.streams.video[0]
-        ovideo = out.add_stream_from_template(vist)
-        oaudio = out.add_stream_from_template(aist) if aist is not None else None
-        _mux_video(out, ovideo, vin, vist, raw, 0)
-        if oaudio is not None:
-          _mux_audio(out, oaudio, ain, aist, 0)
-        out.close()
-      finally:
-        vin.close()
-        if ain is not None:
-          ain.close()
+        _ffmpeg(*video_input, *audio_input, "-map", "0:v:0", *audio_map, *output, timeout=45)
+      except subprocess.CalledProcessError as exc:
+        if not audio_input:
+          raise
+        cloudlog.warning(f"sunnyconf.drives: retrying {src} without qcamera audio: {exc.stderr}")
+        _ffmpeg(*video_input, "-map", "0:v:0", *output, timeout=45)
       tmp.replace(dst)
       cloudlog.info(f"sunnyconf.drives: remuxed {route}--{seg} {cam} in {time.monotonic() - t0:.1f}s")
-    except Exception as exc:
+    except subprocess.CalledProcessError as exc:
+      cloudlog.error(f"sunnyconf.drives: remux failed {src}: {exc.stderr}")
+      raise VideoRemuxError(cam) from exc
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
       cloudlog.exception(f"sunnyconf.drives: remux failed {src}")
       raise VideoRemuxError(cam) from exc
+    finally:
+      tmp.unlink(missing_ok=True)
   _trim_cam_cache()
   return dst
 
