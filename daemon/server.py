@@ -54,6 +54,7 @@ from . import BLOCKED_PARAMS, DAEMON_VERSION, DEFAULT_PORT, SCHEMA_VERSION
 from . import auth
 from . import device
 from . import drives
+from . import registry
 from . import schema_gen
 from . import values
 
@@ -73,11 +74,19 @@ EXTRA_KEYS = {
   "CarList":               {"type": "STRING", "w": False},                    # supported platforms (device-built)
   "CarPlatformBundle":     {"type": "STRING", "w": True, "offroad": True},     # manual car selection (JSON)
   "CarFingerprint":        {"type": "STRING", "w": False},                     # auto-detected platform
-  "ModelManager_ModelsCache":   {"type": "STRING", "w": False},               # available model bundles (manifest, snake_case)
-  "ModelManager_ActiveBundle":  {"type": "STRING", "w": True, "offroad": True},# active model bundle (JSON, camelCase); write "{}" to reset to Default
-  "ModelManager_DownloadIndex": {"type": "INT",    "w": True, "offroad": True},# write a bundle index -> manager downloads + activates it; read = which index is downloading
-  "ModelManager_ClearCache":    {"type": "BOOL",   "w": True, "offroad": True},# write "1" -> manager deletes cached model files (keeps the active one)
-  "ModelManager_LastSyncTime":  {"type": "INT",    "w": True},                # write "0" -> manager refetches the model manifest
+  "ModelManager_ActiveJson":          {"type": "STRING", "w": False},  # URL or dual-source JSON map
+  "ModelManager_ModelsCache":         {"type": "JSON", "w": False},
+  "ModelManager_ModelsCache_Chestnut": {"type": "JSON", "w": False},
+  "ModelManager_ModelsCache_USBGPU":  {"type": "JSON", "w": False},  # legacy
+  "ModelManager_ActiveBundle":        {"type": "JSON", "w": True, "offroad": True},
+  "ModelManager_ActiveBundleChestnut": {"type": "JSON", "w": True, "offroad": True},
+  "ModelManager_ActiveBundleUSBGPU":  {"type": "JSON", "w": True, "offroad": True},  # legacy
+  "ModelManager_DownloadRef":         {"type": "STRING", "w": True, "offroad": True},
+  "ModelManager_DownloadIndex":       {"type": "INT", "w": True, "offroad": True},  # legacy
+  "ModelManager_ClearCache":          {"type": "BOOL", "w": True, "offroad": True},
+  "ModelManager_LastSyncTime":        {"type": "INT", "w": True},
+  "ModelManager_LastSyncTime_Chestnut": {"type": "INT", "w": True},
+  "ModelManager_LastSyncTime_USBGPU": {"type": "INT", "w": True},  # legacy
   "ModelManager_Favs":          {"type": "STRING", "w": True, "offroad": True},# favourited bundles (";"-joined refs)
   # Maps (OSM) page — mirrors the params the stock OSM panel reads/writes
   # (selfdrive/ui/sunnypilot/layouts/settings/osm.py). No onroad gate: the on-device panel has none either.
@@ -90,6 +99,13 @@ EXTRA_KEYS = {
   "OsmDbUpdatesCheck": {"type": "BOOL",   "w": True},    # write true -> mapd_manager starts the download cycle
   "OsmDownloadedDate": {"type": "STRING", "w": False},   # unix ts written by mapd_manager ("Last checked …")
 }
+
+def _extra_spec(key: str):
+  # Clients detect dual-model support by key presence, even when no download is active.
+  if key.startswith("ModelManager_") and not registry.exists(key):
+    return None
+  return EXTRA_KEYS.get(key)
+
 
 def _extra_coerce(et: str, val):
   """Coerce a wire value to the Python type Params.put expects for an EXTRA_KEYS param: JSON-typed params
@@ -1181,7 +1197,7 @@ class _Handler(BaseHTTPRequestHandler):
   def _delete_param(self, key: str):
     """Remove a param — only allowlisted writable EXTRA_KEYS (the stock OSM flow uses params.remove(), and
     remove vs put("") matters: mapd_manager and the update-required alert check key presence)."""
-    ex = EXTRA_KEYS.get(key)
+    ex = _extra_spec(key)
     if ex is None:
       return self._send(404, {"error": "unknown_key", "key": key})
     if not ex.get("w"):
@@ -1203,12 +1219,14 @@ class _Handler(BaseHTTPRequestHandler):
         "value": values.current_transport(self._params, key, ie.type_token),
         "meta": ie.entry,
       })
-    ex = EXTRA_KEYS.get(key)
+    ex = _extra_spec(key)
     if ex is not None:  # custom-page params (CarList/ModelManager_*) not in the settings schema
+      # Older SP versions publish ActiveJson as a plain URL instead of a JSON map.
+      kind = registry.get(key).type if key == "ModelManager_ActiveJson" else ex["type"]
       return self._send(200, {
         "key": key,
-        "value": values.current_transport(self._params, key, ex["type"]),
-        "meta": {"type": "string", "readonly": not ex["w"]},
+        "value": values.current_transport(self._params, key, kind),
+        "meta": {"type": "json" if kind == "JSON" else "string", "readonly": not ex["w"]},
       })
     return self._send(404, {"error": "unknown_key", "key": key})
 
@@ -1257,7 +1275,7 @@ class _Handler(BaseHTTPRequestHandler):
     """Write a custom-page param (CarPlatformBundle / ModelManager_*) from the EXTRA_KEYS allowlist.
     These aren't in the SDUI schema, so they bypass parse_incoming — the value is written as a raw
     string (JSON). Only allowlisted-writable keys are accepted; onroad writes to offroad keys are 409."""
-    ex = EXTRA_KEYS.get(key)
+    ex = _extra_spec(key)
     if ex is None:
       return self._send(404, {"error": "unknown_key", "key": key})
     if not ex.get("w"):
@@ -1267,11 +1285,19 @@ class _Handler(BaseHTTPRequestHandler):
     body = self._body_json()
     if "value" not in body:
       return self._send(400, {"error": "missing_value", "key": key})
+    if key == "ModelManager_DownloadRef":
+      if body["value"] == "":
+        # SP checks for absence, not an empty ref, to cancel a running transfer.
+        return self._delete_param(key)
+      if not isinstance(body["value"], str) or not body["value"].strip():
+        return self._send(400, {"error": "invalid_model_ref", "key": key})
     # Params.put type-checks the value against the param's declared type — see _extra_coerce.
     try:
-      val = _extra_coerce(ex.get("type"), body["value"])
+      val = body["value"] if key == "ModelManager_DownloadRef" else _extra_coerce(ex["type"], body["value"])
     except ValueError:
       return self._send(400, {"error": "not_an_int", "key": key, "value": body["value"]})
+    if ex["type"] == "JSON" and not isinstance(val, dict):
+      return self._send(400, {"error": "invalid_bundle", "key": key})
     try:
       self._params.put(key, val)
     except Exception as e:
