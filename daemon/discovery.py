@@ -34,26 +34,34 @@ _A, _PTR, _TXT, _SRV, _ANY = 1, 12, 16, 33, 255
 def _iface_ip(ifname: str) -> str | None:
   try:
     import fcntl
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    packed = struct.pack("256s", ifname[:15].encode())
-    return socket.inet_ntoa(fcntl.ioctl(s.fileno(), 0x8915, packed)[20:24])  # SIOCGIFADDR
-  except Exception:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+      packed = struct.pack("256s", ifname[:15].encode())
+      flags = struct.unpack_from("H", fcntl.ioctl(s.fileno(), 0x8913, packed), 16)[0]  # SIOCGIFFLAGS
+      if not flags & 1:  # IFF_UP
+        return None
+      return socket.inet_ntoa(fcntl.ioctl(s.fileno(), 0x8915, packed)[20:24])  # SIOCGIFADDR
+  except (ImportError, OSError):
     return None
 
 
-def local_ip() -> str:
+def _local_interface() -> tuple[int, str] | None:
+  # Track the index too: a recreated Wi-Fi interface may get the same DHCP address.
   for ifname in ("wlan0", "wlan1"):
     ip = _iface_ip(ifname)
-    if ip and not ip.startswith("127."):
-      return ip
-  try:                       # default-route fallback
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.connect(("8.8.8.8", 53))
-    ip = s.getsockname()[0]
-    s.close()
-    return ip
-  except Exception:
-    return "0.0.0.0"
+    if ip and ip != "0.0.0.0" and not ip.startswith("127."):
+      try:
+        return socket.if_nametoindex(ifname), ip
+      except OSError:
+        continue
+  try:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+      s.connect(("8.8.8.8", 53))  # route lookup only; no packets sent
+      ip = s.getsockname()[0]
+      if ip != "0.0.0.0" and not ip.startswith("127."):
+        return 0, ip
+  except OSError:
+    pass
+  return None
 
 
 # ---- wire helpers -----------------------------------------------------------
@@ -114,11 +122,13 @@ class _StdlibResponder:
     self.instance = f"{instance}.{SERVICE_TYPE}"      # comma4._sunnyconf._tcp.local.
     self.host = f"{instance}.local."
     self._sock: socket.socket | None = None
+    self._interface: tuple[int, str] | None = None
     self._stop = threading.Event()
     self._thread: threading.Thread | None = None
 
   def _answer_packet(self) -> bytes:
-    ip = local_ip()
+    assert self._interface is not None
+    ip = self._interface[1]
     answers = [
       _rr(self.service, _PTR, _encode_name(self.instance), cache_flush=False),
       _rr(self.instance, _SRV, struct.pack("!HHH", 0, 0, self.port) + _encode_name(self.host), cache_flush=True),
@@ -140,27 +150,29 @@ class _StdlibResponder:
 
   def _loop(self):
     sock = self._sock
-    last_announce = 0.0
+    next_check = time.monotonic() + 3
+    last_announce = float("-inf")
     burst = 3    # RFC 6762 §8.3: a few spaced startup announcements — WiFi multicast is lossy, and a
                  # single lost packet otherwise means waiting out a whole 30s beacon interval
     while not self._stop.is_set():
       # startup burst (1s apart), then the periodic unsolicited announcement every 30s
       now = time.monotonic()
+      if now >= next_check:
+        if _local_interface() != self._interface:
+          return  # rejoin and repeat the startup announcements
+        next_check = now + 3
       if now - last_announce > (1.0 if burst > 0 else 30.0):
         self._send(self._answer_packet())
         last_announce = now
         if burst > 0:
           burst -= 1
       try:
-        sock.settimeout(1.0)
-        data, addr = sock.recvfrom(9000)
+        data, _ = sock.recvfrom(9000)
       except TimeoutError:
         continue
-      except OSError:
-        return                 # socket died (e.g. interface dropped) -> let _run re-setup
       try:
         self._handle_query(data)
-      except Exception:
+      except (IndexError, struct.error):
         pass
 
   def _handle_query(self, data: bytes):
@@ -188,46 +200,37 @@ class _StdlibResponder:
       self._send(self._services_enum_packet())
 
   def _send(self, packet: bytes):
-    try:
-      self._sock.sendto(packet, (_MCAST_ADDR, _MCAST_PORT))
-    except OSError:
-      pass
-
-  def _try_setup(self) -> socket.socket | None:
-    try:
-      sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-      sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-      try:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-      except (AttributeError, OSError):
-        pass
-      sock.bind(("", _MCAST_PORT))
-      mreq = struct.pack("4s4s", socket.inet_aton(_MCAST_ADDR), socket.inet_aton("0.0.0.0"))
-      sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
-      sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 255)
-      return sock
-    except OSError as e:
-      cloudlog.debug(f"sunnyconf: mDNS setup not ready ({e}); will retry")
-      return None
+    self._sock.sendto(packet, (_MCAST_ADDR, _MCAST_PORT))
 
   def _run(self):
-    # retry setup so we survive wlan0 coming up late at boot, or a mid-run interface drop
-    announced = False
     while not self._stop.is_set():
-      sock = self._try_setup()
-      if sock is None:
-        if self._stop.wait(10):
-          return
+      self._interface = _local_interface()
+      if self._interface is None:
+        self._stop.wait(3)
         continue
-      self._sock = sock
-      if not announced:
-        cloudlog.info(f"sunnyconf: mDNS responder advertising {self.instance} (stdlib)")
-        announced = True
-      self._loop()             # returns on socket error or stop
       try:
-        sock.close()
-      except OSError:
-        pass
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+          sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+          try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+          except (AttributeError, OSError):
+            pass
+          sock.bind(("", _MCAST_PORT))
+          # Keep the wildcard listener, but join and transmit on the advertised LAN.
+          # INADDR_ANY can choose cellular or fail entirely without a default route.
+          iface = socket.inet_aton(self._interface[1])
+          sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, socket.inet_aton(_MCAST_ADDR) + iface)
+          sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, iface)
+          sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 255)
+          sock.settimeout(1.0)
+          self._sock = sock
+          cloudlog.info(f"sunnyconf: mDNS advertising {self.instance} on {self._interface[1]}")
+          self._loop()
+      except OSError as e:
+        cloudlog.debug(f"sunnyconf: mDNS socket unavailable ({e}); will retry")
+        self._stop.wait(3)
+      finally:
+        self._sock = None
 
   def start(self):
     self._thread = threading.Thread(target=self._run, name="sunnyconf_mdns", daemon=True)
@@ -235,9 +238,10 @@ class _StdlibResponder:
 
   def stop(self):
     self._stop.set()
-    if self._sock:
+    sock = self._sock
+    if sock:
       try:
-        self._sock.close()
+        sock.close()
       except OSError:
         pass
 
